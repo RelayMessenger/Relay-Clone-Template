@@ -4931,6 +4931,82 @@ describe("Google Search in a text turn", () => {
     expect(request.tools.map((tool: object) => Object.keys(tool)[0])).toEqual(["functionDeclarations"]);
     expect(request.systemInstruction.parts[0].text).not.toContain("Google Search");
   });
+
+  it("recovers and delivers via send when Vertex Google Search returns grounded plain text with no tool call", async () => {
+    const calls: OutboundCall[] = [];
+    const modelBodies: string[] = [];
+    const warnings: string[] = [];
+    vi.spyOn(console, "warn").mockImplementation((line: unknown) => {
+      warnings.push(String(line));
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (isModelGateway(url)) {
+        if (actedThisTurn(init)) return emptyModelStream();
+        modelBodies.push(String(init.body));
+        if (modelBodies.length === 1) {
+          return new Response(`data: ${JSON.stringify({
+            responseId: "response-search-plain-text",
+            candidates: [{
+              content: {
+                role: "model",
+                parts: [{ text: "Gross margins in AI are negative right now [1.2] because inference is subsidized." }],
+              },
+              groundingMetadata: {
+                webSearchQueries: ["AI gross margins negative"],
+                groundingChunks: [{ web: { title: "Example", uri: "https://example.com/margins" } }],
+              },
+              finishReason: "STOP",
+            }],
+          })}\n\n`, { headers: { "content-type": "text/event-stream; charset=utf-8" } });
+        }
+        return actionStream({
+          name: "send",
+          input: { kind: "text", text: "Gross margins in AI are negative right now [1.2] because inference is subsidized." },
+        });
+      }
+      const response = commonRelayResponse(url);
+      if (response) return response;
+      throw new Error(`Unexpected outbound request: ${url}`);
+    }));
+    const chat = await getAgentByName(env.RelayChat, `chat:${CHAT_ID}`);
+    await runInDurableObject(chat, async (instance) => {
+      const agent = instance as unknown as {
+        env: Record<string, unknown>;
+        context: { refreshSystemPrompt(): Promise<unknown> };
+      };
+      agent.env = { ...agent.env, RELAY_WEB_SEARCH: "true" };
+      await agent.context.refreshSystemPrompt();
+    });
+    await expectAcknowledged(messageEvent({ text: "gross margins are negative in ai right now" }));
+    await settleOutbound(calls);
+
+    expect(modelBodies).toHaveLength(2);
+    const first = JSON.parse(modelBodies[0]!)[0].query;
+    const recovery = JSON.parse(modelBodies[1]!)[0].query;
+    expect(first.tools.map((tool: object) => Object.keys(tool)[0]))
+      .toEqual(["googleSearch", "urlContext", "functionDeclarations"]);
+    // Recovery strips provider tools so Vertex strictly enforces mode="ANY".
+    expect(recovery.tools.map((tool: object) => Object.keys(tool)[0]))
+      .toEqual(["functionDeclarations"]);
+    expect(recovery.toolConfig.functionCallingConfig.mode).toBe("ANY");
+    expect(JSON.stringify(recovery.contents.at(-1))).toContain("written as plain text");
+
+    const sent = calls.filter(({ url }) => url.endsWith(`/v1/chats/${CHAT_ID}/messages`));
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(String(sent[0]!.init.body))).toEqual({
+      message: {
+        parts: [{ type: "text", value: "Gross margins in AI are negative right now because inference is subsidized." }],
+        idempotency_key: `relay-agent:${MESSAGE_ID}:1`,
+      },
+    });
+    const storedHistory = await runInDurableObject(chat, (instance) =>
+      JSON.stringify((instance as unknown as { messages: unknown[] }).messages),
+    );
+    expect(storedHistory).not.toContain("written as plain text");
+    expect(warnings.some((line) => line.includes("\"event\":\"relay_plain_text_turn_recovery\"") && line.includes("\"used_provider_tool\":true"))).toBe(true);
+  });
 });
 
 describe("the history the model reads", () => {

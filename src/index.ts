@@ -151,6 +151,26 @@ const RELAY_VISIBLE_ACTIONS: ReadonlySet<string> = new Set([
   "share_contact_card",
 ]);
 /**
+ * Ephemeral user instruction appended in beforeTurn during the one-shot
+ * recovery turn when Vertex bypasses toolChoice="required" alongside server-side
+ * Google Search / URL context and returns unposted plain text.
+ */
+const RELAY_PLAIN_TEXT_RECOVERY_PROMPT =
+  "Your previous response was written as plain text, which Relay never delivers to the person. "
+  + "Deliver your reply now by calling the send tool (or react or stay_silent if appropriate). "
+  + "Send the natural reply directly without mentioning tools or plain text.";
+
+function stepSettledRelayTurn(step: StepContext): boolean {
+  return step.toolResults.some((result) => {
+    if (result.toolName === "stay_silent") return true;
+    if (result.toolName === "start_call") {
+      return (result.output as { status?: unknown } | undefined)?.status === "ringing";
+    }
+    return RELAY_VISIBLE_ACTIONS.has(result.toolName)
+      && (result.output as { status?: unknown } | undefined)?.status !== "not_requested";
+  });
+}
+/**
  * A person's reaction turn: the model may write, react back on the part they
  * reacted to, or stay silent.
  */
@@ -300,6 +320,14 @@ interface ActiveRelayTurn extends RelayTurnIdentity {
    * to stay silent never shows typing.
    */
   startTyping?: () => Promise<unknown>;
+  /** True once a settling Relay Action succeeded during this turn. */
+  settledByAction?: boolean;
+  /** Non-empty plain text from a no-tool step before any settling Action. */
+  unpostedPlainText?: string;
+  /** True when Google Search or URL context ran during this turn. */
+  usedProviderTool?: boolean;
+  /** One-shot recovery pass with provider tools omitted so Vertex enforces mode="ANY". */
+  forceActionDelivery?: boolean;
 }
 
 export class RelayChatAgent extends Think<Bindings> {
@@ -494,6 +522,7 @@ export class RelayChatAgent extends Think<Bindings> {
   }
 
   override getTools(): ToolSet {
+    if (this.trustedRelayTurns.getStore()?.forceActionDelivery) return {};
     return webSearchEnabled(this.env as { RELAY_WEB_SEARCH?: string })
       ? {
         [WEB_SEARCH_TOOL]: relayWebSearchTool(this.env),
@@ -507,14 +536,28 @@ export class RelayChatAgent extends Think<Bindings> {
    * any sources Gemini returned. The grounding data itself is never stored.
    */
   override onStepFinish(step: StepContext): void {
-    const eventId = this.trustedRelayTurns.getStore()?.eventId;
+    const turn = this.trustedRelayTurns.getStore();
+    const eventId = turn?.eventId;
     const use = webSearchUse(step.providerMetadata);
     if (use) {
+      if (turn) turn.usedProviderTool = true;
       console.log(JSON.stringify({ event: "relay_web_search", event_id: eventId, ...use }));
     }
     const pages = urlContextUse(step.providerMetadata);
     if (pages) {
+      if (turn) turn.usedProviderTool = true;
       console.log(JSON.stringify({ event: "relay_url_context", event_id: eventId, ...pages }));
+    }
+    if (turn) {
+      if (stepSettledRelayTurn(step)) {
+        turn.settledByAction = true;
+        turn.unpostedPlainText = undefined;
+      } else if (step.toolCalls.length === 0) {
+        const trimmed = step.text.trim();
+        if (trimmed.length > 0) {
+          turn.unpostedPlainText = trimmed;
+        }
+      }
     }
   }
 
@@ -1344,18 +1387,19 @@ export class RelayChatAgent extends Think<Bindings> {
     this.relayEventTurnBases.set(eventId, base);
     this.activeRelayTurns.set(eventId, supersession);
     try {
-      await this.trustedRelayTurns.run(
-        {
-          chatId: last.chatId,
-          eventId,
-          reactTo: { messageId: last.messageId, partIndex: last.partIndex },
-          replyTo: { messageId: last.messageId, partIndex: last.partIndex },
-          inboundMedia: Promise.resolve(NO_INBOUND_MEDIA),
-          supersessionSignal: supersession.signal,
-          actions: REACTION_TURN_ACTIONS,
-        },
-        () => this.saveMessages([message], { signal: supersession.signal }),
-      );
+      const turn: ActiveRelayTurn = {
+        chatId: last.chatId,
+        eventId,
+        reactTo: { messageId: last.messageId, partIndex: last.partIndex },
+        replyTo: { messageId: last.messageId, partIndex: last.partIndex },
+        inboundMedia: Promise.resolve(NO_INBOUND_MEDIA),
+        supersessionSignal: supersession.signal,
+        actions: REACTION_TURN_ACTIONS,
+      };
+      await this.trustedRelayTurns.run(turn, async () => {
+        await this.saveMessages([message], { signal: supersession.signal });
+        await this.recoverUnpostedPlainTextTurn(turn, supersession.signal);
+      });
     } catch (error) {
       // Superseded mid-turn: the newer Message's own turn answers.
       if (!supersession.signal.aborted) throw error;
@@ -1822,11 +1866,16 @@ export class RelayChatAgent extends Think<Bindings> {
   override async beforeTurn(context: TurnContext): Promise<TurnConfig> {
     // Think has assembled history and memory by the time this hook runs.
     this.relayTurnTiming.getStore()?.mark("history_loaded");
+    const turn = this.trustedRelayTurns.getStore();
+    const forceActionDelivery = turn?.forceActionDelivery === true;
     const actionNames = new Set(Object.keys(this.getActions()));
     // Google Search and URL context are provider tools, not Actions; getTools
-    // offers them only where the Worker has search on.
-    if (WEB_SEARCH_TOOL in context.tools) actionNames.add(WEB_SEARCH_TOOL);
-    if (URL_CONTEXT_TOOL in context.tools) actionNames.add(URL_CONTEXT_TOOL);
+    // offers them only where the Worker has search on. Omit them during
+    // plain-text recovery so Vertex strictly enforces functionCallingConfig.mode="ANY".
+    if (!forceActionDelivery) {
+      if (WEB_SEARCH_TOOL in context.tools) actionNames.add(WEB_SEARCH_TOOL);
+      if (URL_CONTEXT_TOOL in context.tools) actionNames.add(URL_CONTEXT_TOOL);
+    }
     // Think renders inbound attachments as a text line naming the file. Replace
     // the assembled user Message with one that also carries the real bytes, so
     // Gemini looks at the photo, video, or voice memo instead of reading about
@@ -1840,7 +1889,7 @@ export class RelayChatAgent extends Think<Bindings> {
       withInboundMedia(context.messages, media),
       this.messages,
       createRelayClient(this.env),
-      this.trustedRelayTurns.getStore()?.supersessionSignal,
+      turn?.supersessionSignal,
     );
     // Search person memory using the person's own words rather than converted
     // document text or unreadable-attachment notes added by withInboundMedia,
@@ -1854,17 +1903,24 @@ export class RelayChatAgent extends Think<Bindings> {
         ? [...remembered.messages.slice(0, -1), withImages[withImages.length - 1]!]
         : remembered.messages
       : withImages;
+    const baseMessages = withoutPastThoughtSignatures(messages);
+    const turnMessages = forceActionDelivery
+      ? [
+        ...baseMessages,
+        { role: "user" as const, content: RELAY_PLAIN_TEXT_RECOVERY_PROMPT },
+      ]
+      : baseMessages;
     return {
       // Think's Session holds the whole conversation and compacts it
       // (configureSession), so nothing is cut here.
-      messages: withoutPastThoughtSignatures(messages),
+      messages: turnMessages,
       ...(remembered ? { tools: remembered.tools } : {}),
       activeTools: [
         ...Object.keys(context.tools).filter((name) => {
-          const eventActions = this.trustedRelayTurns.getStore()?.actions;
+          const eventActions = turn?.actions;
           return actionNames.has(name) && (!eventActions || eventActions.has(name));
         }),
-        ...(remembered && !this.trustedRelayTurns.getStore()?.actions
+        ...(remembered && !turn?.actions
           ? Object.keys(remembered.tools)
           : []),
       ],
@@ -1883,6 +1939,38 @@ export class RelayChatAgent extends Think<Bindings> {
       providerOptions: { vertex: { thinkingConfig: { thinkingLevel: AGENT_THINKING_LEVEL } } },
       sendReasoning: false,
     };
+  }
+
+  /**
+   * Vertex can satisfy `googleSearch` / `urlContext` server-side and terminate
+   * a step with grounded plain text and zero function calls even under
+   * `functionCallingConfig.mode = "ANY"`. Because RELAY_MESSENGER_DELIVERY
+   * never posts plain text, run one continuation pass with provider tools
+   * removed so Vertex strictly enforces a Relay Action call.
+   */
+  private async recoverUnpostedPlainTextTurn(
+    turn: ActiveRelayTurn,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (
+      turn.settledByAction
+      || !turn.unpostedPlainText
+      || turn.forceActionDelivery
+      || signal.aborted
+      || this.isRelayTurnSuperseded(turn.eventId)
+    ) {
+      return;
+    }
+    console.warn(JSON.stringify({
+      event: "relay_plain_text_turn_recovery",
+      event_id: turn.eventId,
+      used_provider_tool: Boolean(turn.usedProviderTool),
+      text_chars: turn.unpostedPlainText.length,
+    }));
+    void turn.startTyping?.();
+    turn.forceActionDelivery = true;
+    turn.unpostedPlainText = undefined;
+    await this.continueLastTurn(undefined, { signal });
   }
 
   override async chatWithMessengerContext(
@@ -1965,22 +2053,28 @@ export class RelayChatAgent extends Think<Bindings> {
       // so reply_to and thread come from the verified, committed Message.
       const turnMetadata = messenger
         && relayTurnMetadata(messenger, this.committedRelayMessage(eventId));
-      await this.trustedRelayTurns.run(
-        { ...identity, composingSince, inboundMedia, supersessionSignal: supersession.signal, startTyping },
-        () =>
-          super.chatWithMessengerContext(
-            typeof userMessage === "string"
-              ? userMessage
-              : withoutMessengerEvent(userMessage),
-            args[1],
-            context,
-            {
-              ...args[3],
-              signal: turnSignal,
-              ...(turnMetadata ? { metadata: turnMetadata } : {}),
-            },
-          ),
-      );
+      const turn: ActiveRelayTurn = {
+        ...identity,
+        composingSince,
+        inboundMedia,
+        supersessionSignal: supersession.signal,
+        startTyping,
+      };
+      await this.trustedRelayTurns.run(turn, async () => {
+        await super.chatWithMessengerContext(
+          typeof userMessage === "string"
+            ? userMessage
+            : withoutMessengerEvent(userMessage),
+          args[1],
+          context,
+          {
+            ...args[3],
+            signal: turnSignal,
+            ...(turnMetadata ? { metadata: turnMetadata } : {}),
+          },
+        );
+        await this.recoverUnpostedPlainTextTurn(turn, turnSignal);
+      });
     } finally {
       if (typing) await (await typing).stop();
       this.relayStampTasks.delete(typingKey);
