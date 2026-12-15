@@ -18,7 +18,9 @@ export const BUTTONS_GUIDANCE = [
 ].join(" ");
 
 /** What every agent this Worker runs can do in Relay, whoever it is. */
-export const RELAY_CAPABILITY_GUIDANCE = `${BUTTONS_GUIDANCE}
+export const RELAY_CAPABILITY_GUIDANCE = `Always deliver every reply to the person through the send tool; plain text is never shown in Relay, even after searching.
+
+${BUTTONS_GUIDANCE}
 
 ${SELECTION_GUIDANCE} To ask one, send kind text with the question in title and the options in selection. The person's answer comes back as bullet lines of the labels they chose, followed by the values as data.
 
